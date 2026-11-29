@@ -77,9 +77,10 @@ sudo docker exec otbr ot-ctl prefix meshlocal
 sudo docker exec otbr ot-ctl srp server state
 ```
 
-At the last inspection, the Pi reported Thread/SRP `disabled`, network name
-`OpenThread`, channel 11 and PAN ID `0xffff`. Those defaults do not match the
-sensor firmware. If you have since provisioned a matching network, skip step 2.
+The Pi was configured for `MoistNodeDemo` on 2026-11-29 and verified as `leader`
+with SRP `running`. Its previous dataset/state backup is
+`/var/backups/pi-sensor-network-ubj327kx`. On this configured Pi, skip step 2
+and use the normal startup commands.
 
 ### 2. Optional first-time lab network provisioning
 
@@ -92,6 +93,20 @@ Both sides must use the same network configuration. The key below is the
 public demonstration key already present in that firmware, not a private key
 read from your Pi. If your sensor settings differ, align the dataset instead
 of copying these lab values.
+
+The repository includes a reproducible helper for this exact lab setup:
+
+```bash
+cd "$HOME/pi_sensor_collector"
+sudo python3 configure_lab_network.py
+```
+
+It checks the current lab parameters, avoids regenerating a matching dataset,
+backs up the previous dataset/state in a private directory under
+`/var/backups/pi-sensor-network-*`, and enables Thread/SRP. It changes an
+unmatched network, so the warning above applies. It does not install OTBR,
+reboot, build firmware or start the collector. The equivalent manual commands
+follow; use the helper or the manual block, not both.
 
 ```bash
 sudo docker exec otbr ot-ctl thread stop
