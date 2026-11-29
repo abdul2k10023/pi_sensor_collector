@@ -14,6 +14,9 @@ collector and its tests, not RCP firmware or OTBR installation code.
 
 ## Install and run
 
+For the current Pi Zero 2 W with Docker OTBR and a UART RCP, follow the
+[complete Pi command sequence](#complete-pi-command-sequence) below.
+
 ```bash
 git clone git@github.com:abdul2k10023/pi_sensor_collector.git
 cd pi_sensor_collector
@@ -39,6 +42,183 @@ this repository's `sensor_collector.py` to `~/sensor_collector.py`, and run:
 ```bash
 python3 -u ~/sensor_collector.py 2>&1 | tee -a ~/sensor_collector.log
 ```
+
+## Complete Pi command sequence
+
+Run these on the Pi as your normal user (`abdul`). The existing OTBR container
+is named `otbr`; do not install or create a second container. Radio connection
+is `/dev/ttyAMA0` at 115200 baud without RTS/CTS, with Wi-Fi uplink `wlan0`.
+
+### 1. Start OTBR and confirm the radio works
+
+```bash
+sudo systemctl start docker
+sudo docker start otbr
+sudo docker ps --filter name=otbr
+sudo docker logs --tail 80 otbr
+sudo docker exec otbr ot-ctl version
+sudo docker exec otbr ot-ctl state
+```
+
+If startup is still in progress, repeat the final commands after a few seconds.
+Do not proceed past Spinel timeouts, missing radio capabilities, or container
+restart loops: resolve firmware/power/wiring first. `disabled` with successful
+CLI responses can simply mean the Thread network has not been started.
+
+Read the current non-secret network settings before deciding whether setup is
+needed:
+
+```bash
+sudo docker exec otbr ot-ctl networkname
+sudo docker exec otbr ot-ctl channel
+sudo docker exec otbr ot-ctl panid
+sudo docker exec otbr ot-ctl extpanid
+sudo docker exec otbr ot-ctl prefix meshlocal
+sudo docker exec otbr ot-ctl srp server state
+```
+
+At the last inspection, the Pi reported Thread/SRP `disabled`, network name
+`OpenThread`, channel 11 and PAN ID `0xffff`. Those defaults do not match the
+sensor firmware. If you have since provisioned a matching network, skip step 2.
+
+### 2. Optional first-time lab network provisioning
+
+**This changes the Thread network. Run only when intentionally creating the
+lab network for the unchanged `nrf_moisture_node` firmware at `28c139e`. Do not
+run against an existing network you want to preserve.** These commands are
+documented for you to execute; the collector does not run them.
+
+Both sides must use the same network configuration. The key below is the
+public demonstration key already present in that firmware, not a private key
+read from your Pi. If your sensor settings differ, align the dataset instead
+of copying these lab values.
+
+```bash
+sudo docker exec otbr ot-ctl thread stop
+sudo docker exec otbr ot-ctl ifconfig down
+sudo docker exec otbr ot-ctl dataset init new
+sudo docker exec otbr ot-ctl dataset networkname MoistNodeDemo
+sudo docker exec otbr ot-ctl dataset channel 15
+sudo docker exec otbr ot-ctl dataset panid 0x1234
+sudo docker exec otbr ot-ctl dataset extpanid 1111111122222222
+sudo docker exec otbr ot-ctl dataset networkkey 00112233445566778899aabbccddeeff
+sudo docker exec otbr ot-ctl dataset meshlocalprefix fdde:ad00:beef:0::
+sudo docker exec otbr ot-ctl dataset commit active
+```
+
+PAN ID `0x1234` is decimal 4660. The mesh-local prefix above matches the pinned
+sensor's default prefix. `dataset init new` generates the other operational
+dataset fields; it must not be repeated as a daily startup command. The existing
+container persists its dataset under `/var/lib/otbr` on the Pi.
+
+### 3. Start Thread and enable SRP
+
+After provisioning, or when restarting an already provisioned network:
+
+```bash
+sudo docker exec otbr ot-ctl ifconfig up
+sudo docker exec otbr ot-ctl thread start
+sudo docker exec otbr ot-ctl srp server enable
+sudo docker exec otbr ot-ctl state
+sudo docker exec otbr ot-ctl srp server state
+ip -6 addr show dev wpan0
+```
+
+Allow time for role election/attachment. A lone border router should normally
+become `leader`; `router` is also an attached role in a larger network. SRP
+should report `running` once active; transient `stopped` while waiting for
+network readiness is not a registered sensor. Repeat the state checks rather
+than regenerating the dataset. The image must include its SRP advertising proxy
+for registered services to appear through mDNS on `wlan0`.
+
+Now power the sensor running the `nrf_moisture_node` image. It should attach as a
+child and register its service. These read-only commands show progress:
+
+```bash
+sudo docker exec otbr ot-ctl child table
+sudo docker exec otbr ot-ctl srp server host
+sudo docker exec otbr ot-ctl srp server service
+```
+
+Empty child/service listings are expected before the sensor is ready. A child
+entry confirms attachment, not receipt of application readings. Look for a
+`moist-...` service with type `_moisture._udp` and port 4242.
+
+### 4. Get or update this collector
+
+```bash
+sudo apt-get update
+sudo apt-get install -y git python3-zeroconf
+cd "$HOME"
+if [ ! -d pi_sensor_collector ]; then
+    git clone https://github.com/abdul2k10023/pi_sensor_collector.git
+fi
+cd "$HOME/pi_sensor_collector"
+git switch main
+git pull --ff-only origin main
+python3 -m unittest discover -v
+```
+
+HTTPS avoids requiring a GitHub SSH key on the Pi. If GitHub requests repository
+authentication, use your authorized GitHub access; do not copy private SSH keys
+from another computer. If the target directory exists but is not this Git
+checkout, inspect it instead of cloning over it.
+
+### 5. Run exactly one collector
+
+Stop the previous collector with Ctrl+C in its terminal first. You can inspect
+running processes and UDP ownership without killing anything:
+
+```bash
+pgrep -af '[s]ensor_collector.py'
+sudo ss -lunp 'sport = :4242'
+```
+
+Then start from the cloned repository:
+
+```bash
+cd "$HOME/pi_sensor_collector"
+python3 -u sensor_collector.py --interface wpan0 --discovery-interface wlan0 2>&1 | tee -a "$HOME/sensor_collector.log"
+```
+
+This uses the versioned repository copy, so the separate old
+`~/sensor_collector.py` does not need updating. Expect `Discovered`, `OPEN`,
+`OPEN_ACK`, then `DATA ... us=...` messages once the sensor is ready. The first
+batch follows the handshake; later batches arrive every five minutes.
+With no sensor, a discovery/listening message without readings is normal.
+
+From a second terminal you can watch the log:
+
+```bash
+tail -f "$HOME/sensor_collector.log"
+```
+
+Ctrl+C stops the foreground collector. No background service is created. For
+normal subsequent runs, use steps 1, 3 and 5; use step 4 when updating software.
+**Do not repeat step 2** for an already configured network.
+
+### Troubleshooting and stopping
+
+```bash
+# Radio/container errors:
+sudo docker logs --tail 100 otbr
+# Sensor registration and attachment:
+sudo docker exec otbr ot-ctl state
+sudo docker exec otbr ot-ctl child table
+sudo docker exec otbr ot-ctl srp server service
+# Stop OTBR only when you intend to stop border-router operation:
+sudo docker stop otbr
+```
+
+If the child table stays empty, check the flashed sensor image, power and shared
+dataset. If the child attaches but no service is registered, check the sensor's
+SRP status and server state. If SRP lists the service but the collector does not
+discover it, check OTBR's advertising proxy and the `wlan0` discovery interface.
+If `ERROR busy` appears after a collector restart, the sensor may still belong
+to its earlier IPv6 endpoint until its 15-minute session timeout expires.
+
+References: [OpenThread dataset CLI](https://openthread.io/reference/cli/commands#dataset)
+and [SRP server/client setup](https://openthread.io/reference/cli/concepts/srp).
 
 ## Protocol
 
