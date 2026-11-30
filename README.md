@@ -45,9 +45,41 @@ python3 -u ~/sensor_collector.py 2>&1 | tee -a ~/sensor_collector.log
 
 ## Complete Pi command sequence
 
-Run these on the Pi as your normal user (`abdul`). The existing OTBR container
-is named `otbr`; do not install or create a second container. Radio connection
-is `/dev/ttyAMA0` at 115200 baud without RTS/CTS, with Wi-Fi uplink `wlan0`.
+Run these on the Pi as your normal user. The OTBR container is named `otbr`.
+The radio connects through `/dev/ttyAMA0` at 115200 baud without RTS/CTS.
+OTBR uses `wlan0` for Wi-Fi and `wpan0` for Thread.
+
+### 0. Install OTBR on a fresh Pi
+
+If `sudo docker container inspect otbr` already succeeds, continue at step 1.
+For a fresh 64-bit Raspberry Pi OS installation, use the [RCP setup guide][rcp]
+to build and flash the UART RCP and connect it to the Pi. From that checkout,
+copy the two Pi installers to the Pi, substituting your SSH destination:
+
+```bash
+scp radio_rcp/pi-configure-uart.sh radio_rcp/pi-install-otbr.sh abdul@192.168.178.30:
+```
+
+On the Pi, configure the UART and reboot:
+
+```bash
+sudo bash ~/pi-configure-uart.sh
+sudo reboot
+```
+
+Reconnect to the Pi with the RCP powered and wired. Install and start the
+prebuilt OTBR container:
+
+```bash
+sudo modprobe tun
+sudo bash ~/pi-install-otbr.sh
+```
+
+The installer records the selected image digest in `/etc/otbr/image` and
+keeps OTBR data in `/var/lib/otbr`. Continue with the radio checks below,
+then use step 2 for lab provisioning or load your intended dataset.
+
+[rcp]: https://github.com/abdul2k10023/Agri_node/tree/radio_rcp/radio_rcp
 
 ### 1. Start OTBR and confirm the radio works
 
