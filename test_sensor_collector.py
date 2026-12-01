@@ -30,9 +30,9 @@ class ProtocolTests(unittest.TestCase):
                   f"session={session_id} interval_ms=300000 node={NODE}").encode()
         self.collector.receive(packet, PEER, 1)
 
-    def data(self, node=NODE, session=123, seq=1, samples="51,52,-1,51,53", status=-5):
-        return (f"DATA version=1 node={node} session={session} seq={seq} "
-                f"status={status} us={samples}").encode()
+    def data(self, node=NODE, session=123, seq=1, average_us=640, moisture_pct=42, status=0):
+        return (f"DATA version=2 node={node} session={session} seq={seq} "
+                f"status={status} average_us={average_us} moisture_pct={moisture_pct}").encode()
 
     def test_dns_discovery_opens_and_retries_same_request(self):
         self.collector.tick(0)
@@ -79,11 +79,40 @@ class ProtocolTests(unittest.TestCase):
     def test_bad_values_not_acknowledged(self):
         self.opened()
         for packet in (self.data(seq=0), self.data(seq=MAX_U32 + 1),
-                       self.data(samples="1,2,3,4"), self.data(status=1),
-                       self.data(samples="1,2,-2,4,5"),
-                       self.data(samples=f"1,2,{1 << 63},4,5")):
+                       self.data(status=1), self.data(status=-(1 << 31) - 1),
+                       self.data(average_us=-2), self.data(average_us=1 << 63),
+                       self.data(moisture_pct=-2), self.data(moisture_pct=101),
+                       self.data(average_us=-1, moisture_pct=-1),
+                       self.data(status=-5, average_us=-1, moisture_pct=42),
+                       self.data(moisture_pct=-1), self.data() + b" extra=1",
+                       f"DATA version=1 node={NODE} session=123 seq=1 status=0 us=1,2,3,4,5".encode()):
             self.collector.receive(packet, PEER, 2)
         self.assertEqual(self.sock.sent, [])
+
+    def test_partial_failure_with_valid_average_is_logged_and_acknowledged(self):
+        self.opened()
+        packet = self.data(status=-5)
+        with patch("sensor_collector.logging.info") as log:
+            self.collector.receive(packet, PEER, 2)
+        log.assert_called_once_with("%s", packet.decode("ascii"))
+        self.assertEqual(self.sock.sent[-1][0], b"DATA_ACK session=123 seq=1")
+
+    def test_unavailable_values_with_error_are_acknowledged(self):
+        self.opened()
+        for seq, average_us, moisture_pct in ((1, -1, -1), (2, 640, -1)):
+            with self.subTest(seq=seq):
+                self.collector.receive(self.data(seq=seq, status=-22,
+                                                average_us=average_us,
+                                                moisture_pct=moisture_pct), PEER, seq + 1)
+                self.assertEqual(self.sock.sent[-1][0],
+                                 f"DATA_ACK session=123 seq={seq}".encode())
+
+    def test_percentage_endpoints_are_valid(self):
+        self.opened()
+        for seq, average_us, moisture_pct in ((1, 0, 0), (2, 1450, 100)):
+            self.collector.receive(self.data(seq=seq, average_us=average_us,
+                                            moisture_pct=moisture_pct), PEER, seq + 1)
+        self.assertEqual(len(self.sock.sent), 2)
 
     def test_new_session_resets_sequence(self):
         self.opened()

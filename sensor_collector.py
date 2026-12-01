@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Collect nrf_moisture_node v1 batches via OTBR DNS-SD discovery."""
+"""Collect filtered moisture DATA v2 via OTBR DNS-SD discovery."""
 
 import argparse
 import ipaddress
 import logging
+from logging.handlers import RotatingFileHandler
 import queue
 import re
 import secrets
@@ -29,10 +30,11 @@ OPEN_ACK = re.compile(
     rb" node=(?P<node>[0-9a-f]{16})"
 )
 DATA = re.compile(
-    rb"DATA version=1 node=(?P<node>[0-9a-f]{16})"
+    rb"DATA version=2 node=(?P<node>[0-9a-f]{16})"
     rb" session=(?P<session>[0-9]{1,10}) seq=(?P<seq>[0-9]{1,10})"
     rb" status=(?P<status>-?[0-9]{1,10})"
-    rb" us=(?P<samples>-?[0-9]{1,19}(?:,-?[0-9]{1,19}){4})"
+    rb" average_us=(?P<average_us>-?[0-9]{1,19})"
+    rb" moisture_pct=(?P<moisture_pct>-?[0-9]{1,3})"
 )
 
 
@@ -150,9 +152,13 @@ class Collector:
             return
         sequence = int(message["seq"])
         status = int(message["status"])
-        samples = [int(value) for value in message["samples"].split(b",")]
+        average_us = int(message["average_us"])
+        moisture_pct = int(message["moisture_pct"])
         if (not 0 < sequence <= MAX_U32 or not -(1 << 31) <= status <= 0
-                or any(not -1 <= value < (1 << 63) for value in samples)):
+                or not -1 <= average_us < (1 << 63)
+                or not -1 <= moisture_pct <= 100
+                or (average_us == -1 and moisture_pct != -1)
+                or (status == 0 and (average_us < 0 or moisture_pct < 0))):
             return
         if sequence > session.last_sequence:
             logging.info("%s", packet.decode("ascii"))
@@ -251,8 +257,16 @@ def main():
     parser = argparse.ArgumentParser(description="Collect SRP/DNS-SD Thread sensor batches")
     parser.add_argument("--interface", default="wpan0", help="Thread interface for legacy DISCOVER")
     parser.add_argument("--discovery-interface", default="wlan0", help="OTBR mDNS uplink")
+    parser.add_argument("--log-file", help="Also append to a rotating log (5 MiB, three backups)")
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    handlers = [logging.StreamHandler()]
+    if args.log_file:
+        try:
+            handlers.append(RotatingFileHandler(args.log_file, maxBytes=5 * 1024 * 1024,
+                                               backupCount=3, encoding="utf-8"))
+        except OSError as error:
+            parser.exit(1, f"Collector log: {error}\n")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", handlers=handlers)
     try:
         from zeroconf import IPVersion, ServiceBrowser, Zeroconf
     except ImportError:

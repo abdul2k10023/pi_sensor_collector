@@ -2,8 +2,8 @@
 
 Python receiver for the Pro Micro nRF52840 moisture sensor firmware on the
 [`nrf_moisture_node` branch](https://github.com/abdul2k10023/Agri_node/tree/nrf_moisture_node),
-protocol implementation commit `28c139e`. This repository contains only the Pi
-collector and its tests, not RCP firmware or OTBR installation code.
+DATA version 2 implementation commit `477c966`. This repository contains the Pi
+collector, tests and a systemd unit, not RCP firmware or OTBR installation code.
 
 ## Requirements
 
@@ -31,9 +31,9 @@ Defaults are Thread interface `wpan0`, discovery uplink `wlan0`, and UDP port
 python3 -u sensor_collector.py --interface wpan0 --discovery-interface wlan0
 ```
 
-Stop the old collector before starting this one: only one instance can bind UDP
-port 4242. No systemd service or automatic restart is installed. Ctrl+C stops
-the collector. Configure log rotation separately for long-running deployments.
+Stop the service before running a foreground collector: only one instance can
+bind UDP port 4242. Ctrl+C stops a foreground collector. See
+[boot startup](#boot-startup-with-systemd) to install the system service.
 The collector does not create or change the Thread dataset.
 
 If retaining the earlier home-directory command, back up the old script, copy
@@ -230,7 +230,7 @@ python3 -u sensor_collector.py --interface wpan0 --discovery-interface wlan0 2>&
 
 This uses the versioned repository copy, so the separate old
 `~/sensor_collector.py` does not need updating. Expect `Discovered`, `OPEN`,
-`OPEN_ACK`, then `DATA ... us=...` messages once the sensor is ready. The first
+`OPEN_ACK`, then `DATA version=2 ... average_us=... moisture_pct=...` messages once the sensor is ready. The first
 batch follows the handshake; later batches arrive every five minutes.
 With no sensor, a discovery/listening message without readings is normal.
 
@@ -240,9 +240,72 @@ From a second terminal you can watch the log:
 tail -f "$HOME/sensor_collector.log"
 ```
 
-Ctrl+C stops the foreground collector. No background service is created. For
-normal subsequent runs, use steps 1, 3 and 5; use step 4 when updating software.
+Ctrl+C stops the foreground collector. For automatic operation, stop this
+foreground process and install the service below. For manual subsequent runs,
+use steps 1, 3 and 5; use step 4 when updating software.
 **Do not repeat step 2** for an already configured network.
+
+## Boot startup with systemd
+
+The supplied unit targets this Pi's user `abdul` and checkout
+`/home/abdul/pi_sensor_collector`. Adjust `User`, `WorkingDirectory`, `ExecStart`
+and the log path if installing for another user. It runs Python as `abdul`, starts
+at boot and restarts after exit with a ten-second delay. It waits for the network
+and Docker startup order; if `wpan0` is not available yet, Python exits and
+systemd retries. It does not regenerate the dataset or change radio settings.
+
+After updating the checkout (step 4), stop any foreground collector and run:
+
+```bash
+cd "$HOME/pi_sensor_collector"
+sudo systemctl enable --now docker
+sudo docker update --restart unless-stopped otbr
+sudo docker start otbr
+sudo install -m 0644 systemd/sensor-collector.service /etc/systemd/system/sensor-collector.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now sensor-collector.service
+sudo systemctl status sensor-collector.service --no-pager
+tail -f "$HOME/sensor_collector.log"
+```
+
+Docker restores the existing OTBR container after boot unless it was explicitly
+stopped. After deliberately stopping it, use `sudo docker start otbr` to resume.
+The collector can stay running while sensors are absent. A listening message
+without DATA is expected until a sensor attaches, registers and opens a session.
+After reboot, check OTBR `state` and `srp server state` using the earlier commands.
+
+The service logs both to the journal and `/home/abdul/sensor_collector.log`.
+The file rotates at 5 MiB with three backups (`.1`, `.2`, `.3`); existing log
+contents are retained. The Python `--log-file PATH` option controls file logging;
+without it, only the console/journal receives logs. Do not pipe the service through
+`tee` or run another collector on port 4242.
+
+```bash
+# Check, stop or restart the collector:
+systemctl is-enabled sensor-collector.service
+systemctl is-active sensor-collector.service
+sudo systemctl stop sensor-collector.service
+sudo systemctl restart sensor-collector.service
+# View sensor file logs and service/startup errors:
+tail -n 100 "$HOME/sensor_collector.log"
+sudo journalctl -u sensor-collector.service -n 100 --no-pager
+sudo journalctl -u sensor-collector.service -f
+# Check or restart OTBR:
+sudo docker ps --filter name=otbr
+sudo docker logs --tail 80 otbr
+sudo docker start otbr
+```
+
+To deploy later code updates:
+
+```bash
+cd "$HOME/pi_sensor_collector"
+git pull --ff-only origin main
+python3 -m unittest discover -v
+sudo install -m 0644 systemd/sensor-collector.service /etc/systemd/system/sensor-collector.service
+sudo systemctl daemon-reload
+sudo systemctl restart sensor-collector.service
+```
 
 ### Troubleshooting and stopping
 
@@ -275,22 +338,34 @@ and [SRP server/client setup](https://openthread.io/reference/cli/concepts/srp).
 3. Send `OPEN version=1 request=NUMBER interval_ms=300000` from one persistent
    UDP socket; retry the same request every five seconds until acknowledged.
 4. Accept `OPEN_ACK` and track the returned session per sensor.
-5. Receive five raw charge times, log each new sequence, and send `DATA_ACK`.
+5. Receive the filtered average and percentage, log each new sequence, and send `DATA_ACK`.
 
 Example exchange:
 
 ```text
 OPEN version=1 request=42 interval_ms=300000
 OPEN_ACK version=1 request=42 session=123 interval_ms=300000 node=0123456789abcdef
-DATA version=1 node=0123456789abcdef session=123 seq=1 status=0 us=51,52,50,51,53
+DATA version=2 node=0123456789abcdef session=123 seq=1 status=0 average_us=640 moisture_pct=42
 DATA_ACK session=123 seq=1
 ```
 
 The sensor sends the first batch after OPEN, then every five minutes. No request
-is required for each batch. Failed sensor samples are `-1`, and a negative
-status denotes a measurement error. No calibration, averaging or application
-authentication/encryption is performed. Session IDs are correlation values,
-not credentials.
+is required for each batch. On the sensor, ten raw times are filtered with
+`margin = max(1.5 * IQR, 40 us)` and inclusive Q1-margin through Q3+margin bounds.
+The accepted times are averaged and only that average is converted to relative
+wetness using static dry/wet endpoints. The collector does not recalculate it.
+See the firmware README for quartiles, minimum sample counts and calibration.
+
+DATA version 2 replaces the old five-value `us=` field. The collector strictly
+accepts `average_us` >= -1 within signed 64-bit range, `moisture_pct` -1 or 0..100,
+and signed 32-bit `status` <= 0. Status 0 requires valid average and percentage.
+Negative status can accompany a usable result after partial acquisition failure.
+An average of -1 requires percentage -1; an invalid calibration can leave a valid
+average and percentage -1. Invalid or old DATA version 1 packets are not logged
+or acknowledged. SRP TXT, DISCOVER, OPEN and OPEN_ACK retain version 1; DATA_ACK
+is unchanged. Update the collector together with the sensor firmware.
+Application authentication/encryption is not implemented. Session IDs are
+correlation values, not credentials.
 
 Duplicate DATA packets are acknowledged again without logging another reading.
 Unanswered OPEN requests can try other advertised IPv6 addresses. A lost
@@ -306,8 +381,8 @@ experimental `sensor_node` firmware is also supported.
 python3 -m unittest discover -v
 ```
 
-The 11 protocol tests use fake sockets and do not contact sensors or alter the
+The 14 protocol tests use fake sockets and do not contact sensors or alter the
 network. They cover discovery-to-OPEN, retries, lost ACKs, duplicate handling,
-bad values, session recovery, multiple sensors and legacy discovery. They passed
-on Windows and the Pi. The real discovery library also initialized on the Pi;
-end-to-end sensor readings remain to be validated when the sensor is ready.
+bad values, DATA v2 averages/percentages, failure sentinels, old-format rejection,
+session recovery, multiple sensors and legacy discovery. Run them on each target
+after updates; they do not prove end-to-end radio/sensor operation.
