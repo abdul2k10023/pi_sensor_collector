@@ -3,7 +3,7 @@ import types
 import unittest
 from unittest.mock import patch
 
-from sensor_collector import Collector, MAX_U32, REOPEN_AFTER, resolve_service
+from sensor_collector import Collector, MAX_U32, REPORT_GRACE, resolve_service
 
 NODE = "0123456789abcdef"
 NAME = f"moist-{NODE}._moisture._udp.local."
@@ -25,10 +25,10 @@ class ProtocolTests(unittest.TestCase):
         self.collector.discovered(NODE, [PEER], NAME, 0)
         self.session = self.collector.sessions[NODE]
 
-    def opened(self, session_id=123):
-        packet = (f"OPEN_ACK version=1 request={self.session.request} "
-                  f"session={session_id} interval_ms=300000 node={NODE}").encode()
-        self.collector.receive(packet, PEER, 1)
+    def opened(self, session_id=123, interval_ms=300000, now=1):
+        packet = (f"OPEN_ACK version=2 request={self.session.request} "
+                  f"session={session_id} interval_ms={interval_ms} node={NODE}").encode()
+        self.collector.receive(packet, PEER, now)
 
     def data(self, node=NODE, session=123, seq=1, average_us=640, moisture_pct=42, status=0):
         return (f"DATA version=2 node={node} session={session} seq={seq} "
@@ -41,7 +41,7 @@ class ProtocolTests(unittest.TestCase):
         self.collector.tick(5)
         self.assertEqual(self.sock.sent[0], self.sock.sent[1])
         self.assertEqual(self.sock.sent[0][0],
-                         f"OPEN version=1 request={self.session.request} interval_ms=300000".encode())
+                         f"OPEN version=2 request={self.session.request}".encode())
 
     def test_ack_stops_open_retries(self):
         self.opened()
@@ -68,7 +68,7 @@ class ProtocolTests(unittest.TestCase):
 
     def test_wrong_request_or_endpoint_rejected(self):
         wrong_request = (self.session.request % MAX_U32) + 1
-        packet = (f"OPEN_ACK version=1 request={wrong_request} session=123 "
+        packet = (f"OPEN_ACK version=2 request={wrong_request} session=123 "
                   f"interval_ms=300000 node={NODE}").encode()
         self.collector.receive(packet, PEER, 1)
         self.assertFalse(self.session.opened)
@@ -124,7 +124,7 @@ class ProtocolTests(unittest.TestCase):
 
     def test_missing_reports_reopen_without_waiting_for_new_discovery(self):
         self.opened()
-        self.collector.tick(REOPEN_AFTER + 2)
+        self.collector.tick(300 + REPORT_GRACE + 2)
         self.assertFalse(self.session.opened)
         self.assertTrue(self.sock.sent[-1][0].startswith(b"OPEN "))
 
@@ -137,16 +137,71 @@ class ProtocolTests(unittest.TestCase):
         self.opened()
         self.assertFalse(self.collector.sessions[other_node].opened)
 
-    def test_legacy_discovery_still_opens(self):
+    def test_legacy_discovery_is_ignored(self):
         collector = Collector(self.sock)
         collector.receive(f"DISCOVER version=1 node={NODE}".encode(), PEER, 0)
         collector.tick(0)
-        self.assertTrue(self.sock.sent[-1][0].startswith(b"OPEN "))
+        self.assertEqual(self.sock.sent, [])
+        self.assertEqual(collector.sessions, {})
+
+    def test_two_minute_sensor_reopens_at_four_minutes_after_data(self):
+        self.opened(interval_ms=120000)
+        self.collector.receive(self.data(), PEER, 2)
+        self.sock.sent.clear()
+        self.collector.tick(241.9)
+        self.assertEqual(self.sock.sent, [])
+        self.collector.tick(242)
+        self.assertEqual(self.sock.sent[-1][0],
+                         f"OPEN version=2 request={self.session.request}".encode())
+        self.assertFalse(self.session.opened)
+
+    def test_duplicate_ack_and_data_do_not_postpone_missing_data_recovery(self):
+        self.opened(interval_ms=120000)
+        self.collector.receive(self.data(), PEER, 2)
+        self.opened(interval_ms=120000, now=200)
+        self.collector.receive(self.data(), PEER, 220)
+        self.assertEqual(self.session.data_deadline, 242)
+        self.collector.tick(242)
+        self.assertFalse(self.session.opened)
+        self.opened(interval_ms=120000, now=243)
+        self.collector.tick(244)
+        self.assertTrue(self.session.opened)  # No immediate recovery loop.
+        self.assertEqual(self.session.data_deadline, 482)
+
+    def test_invalid_interval_or_old_ack_does_not_open_session(self):
+        for interval in (0, 999, 600001, MAX_U32 + 1):
+            self.opened(interval_ms=interval)
+            self.assertFalse(self.session.opened)
+        old_ack = (f"OPEN_ACK version=1 request={self.session.request} session=123 "
+                   f"interval_ms=300000 node={NODE}").encode()
+        self.collector.receive(old_ack, PEER, 1)
+        self.assertFalse(self.session.opened)
+
+    def test_each_sensor_has_its_own_interval(self):
+        self.opened(interval_ms=120000)
+        other_node = "fedcba9876543210"
+        other_peer = ("fd00::456", 4242, 0, 0)
+        self.collector.discovered(other_node, [other_peer], "other service", 0)
+        other = self.collector.sessions[other_node]
+        packet = (f"OPEN_ACK version=2 request={other.request} session=456 "
+                  f"interval_ms=300000 node={other_node}").encode()
+        self.collector.receive(packet, other_peer, 1)
+        self.collector.tick(241)
+        self.assertFalse(self.session.opened)
+        self.assertTrue(other.opened)
+
+    def test_new_session_learns_new_interval_and_restarts_deadline(self):
+        self.opened(interval_ms=300000)
+        self.collector.receive(self.data(seq=20), PEER, 2)
+        self.opened(session_id=456, interval_ms=120000, now=100)
+        self.assertEqual(self.session.interval_ms, 120000)
+        self.assertEqual(self.session.data_deadline, 340)
+        self.assertEqual(self.session.last_sequence, 0)
 
     def test_resolver_uses_advertised_ipv6_and_port(self):
         class Info:
             port = 4242
-            properties = {b"version": b"1"}
+            properties = {b"version": b"2"}
 
             def parsed_addresses(self, version):
                 return ["fd00::123", "fe80::1", "::1", "ff03::1"]
@@ -155,6 +210,8 @@ class ProtocolTests(unittest.TestCase):
         module = types.SimpleNamespace(IPVersion=types.SimpleNamespace(V6Only=6))
         with patch.dict(sys.modules, zeroconf=module):
             self.assertEqual(resolve_service(zc, NAME), [PEER])
+            Info.properties = {b"version": b"1"}
+            self.assertEqual(resolve_service(zc, NAME), [])
 
 
 if __name__ == "__main__":

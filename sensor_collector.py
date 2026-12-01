@@ -9,24 +9,22 @@ import queue
 import re
 import secrets
 import socket
-import struct
 import time
 from dataclasses import dataclass
 
 PORT = 4242
-GROUP = "ff03::1"
 SERVICE_TYPE = "_moisture._udp.local."
-INTERVAL_MS = 300_000
+MIN_INTERVAL_MS = 1000
+MAX_INTERVAL_MS = 600_000
 OPEN_RETRY = 5
-REOPEN_AFTER = 660  # Allow two missing five-minute batches before retrying OPEN.
+REPORT_GRACE = 120  # Two minutes beyond each sensor's announced interval.
 SESSION_TTL = 960
 MAX_U32 = (1 << 32) - 1
 MAX_NODES = 64
 SERVICE_NAME = re.compile(r"moist-([0-9a-f]{16})\._moisture\._udp\.local\.")
-DISCOVER = re.compile(rb"DISCOVER version=1 node=(?P<node>[0-9a-f]{16})")
 OPEN_ACK = re.compile(
-    rb"OPEN_ACK version=1 request=(?P<request>[0-9]{1,10})"
-    rb" session=(?P<session>[0-9]{1,10}) interval_ms=300000"
+    rb"OPEN_ACK version=2 request=(?P<request>[0-9]{1,10})"
+    rb" session=(?P<session>[0-9]{1,10}) interval_ms=(?P<interval_ms>[0-9]{1,10})"
     rb" node=(?P<node>[0-9a-f]{16})"
 )
 DATA = re.compile(
@@ -55,6 +53,8 @@ class Session:
     opened: bool = False
     next_open: float = 0
     attempts: int = 0
+    interval_ms: int = 0
+    data_deadline: float = 0
 
 
 class Collector:
@@ -74,7 +74,7 @@ class Collector:
                               tuple(peers), service_name)
             self.sessions[node] = session
             logging.info("Discovered node=%s peer=[%s]:%s service=%s",
-                         node, *session.peer[:2], service_name or "legacy DISCOVER")
+                         node, *session.peer[:2], service_name)
         else:
             session.candidates = tuple(peers)
             session.service_name = service_name or session.service_name
@@ -91,7 +91,7 @@ class Collector:
         if session.attempts and session.attempts % 3 == 0:
             index = (session.attempts // 3) % len(session.candidates)
             session.peer = session.candidates[index]
-        message = f"OPEN version=1 request={session.request} interval_ms={INTERVAL_MS}"
+        message = f"OPEN version=2 request={session.request}"
         self.send(message, session.peer)
         session.attempts += 1
         session.next_open = now + OPEN_RETRY
@@ -103,25 +103,18 @@ class Collector:
             if not session.service_name and now - session.last_seen >= SESSION_TTL:
                 del self.sessions[node]
                 continue
-            if session.opened and now - session.last_seen >= REOPEN_AFTER:
+            if session.opened and now >= session.data_deadline:
                 session.opened = False
                 session.attempts = 0
                 session.next_open = now
+                # Bound repeated recovery cycles even when OPEN_ACK arrives but
+                # DATA remains missing. Duplicate ACKs never extend this deadline.
+                session.data_deadline = now + session.interval_ms / 1000 + REPORT_GRACE
                 logging.warning("No recent DATA from %s; reopening session", node)
             if not session.opened and now >= session.next_open:
                 self.send_open(node, session, now)
 
     def receive(self, packet, peer, now):
-        discovery = DISCOVER.fullmatch(packet)
-        if discovery:
-            node = discovery["node"].decode("ascii")
-            self.discovered(node, [peer], "", now)
-            session = self.sessions.get(node)
-            if session and peer_key(session.peer) == peer_key(peer):
-                session.opened = False
-                session.next_open = min(session.next_open, now)
-            return
-
         opened = OPEN_ACK.fullmatch(packet)
         message = opened or DATA.fullmatch(packet)
         if message is None:
@@ -135,14 +128,22 @@ class Collector:
                 or not 0 < session_id <= MAX_U32):
             return
         if opened:
+            interval_ms = int(opened["interval_ms"])
+            if not MIN_INTERVAL_MS <= interval_ms <= MAX_INTERVAL_MS:
+                return
             if int(opened["request"]) == session.request:
                 if session.session_id != session_id:
                     session.last_sequence = 0
+                    session.interval_ms = interval_ms
+                    session.data_deadline = now + interval_ms / 1000 + REPORT_GRACE
+                elif session.interval_ms != interval_ms:
+                    return  # A fixed sensor interval cannot change mid-session.
                 session.session_id = session_id
                 session.opened = True
                 session.attempts = 0
                 session.last_seen = now
-                logging.info("OPEN_ACK node=%s session=%d", node, session_id)
+                logging.info("OPEN_ACK node=%s session=%d interval_ms=%d timeout_s=%g",
+                             node, session_id, interval_ms, interval_ms / 1000 + REPORT_GRACE)
             return
         if session.session_id != session_id:
             # Recover a lost OPEN_ACK without changing the request or sample schedule.
@@ -163,6 +164,7 @@ class Collector:
         if sequence > session.last_sequence:
             logging.info("%s", packet.decode("ascii"))
             session.last_sequence = sequence
+            session.data_deadline = now + session.interval_ms / 1000 + REPORT_GRACE
         self.send(f"DATA_ACK session={session_id} seq={sequence}", peer)
         session.opened = True
         session.last_seen = now
@@ -195,7 +197,7 @@ def resolve_service(zeroconf, name):
     from zeroconf import IPVersion
 
     info = zeroconf.get_service_info(SERVICE_TYPE, name, timeout=500)
-    if info is None or info.properties.get(b"version") != b"1" or not 0 < info.port <= 65535:
+    if info is None or info.properties.get(b"version") != b"2" or not 0 < info.port <= 65535:
         return []
     peers = []
     for text in info.parsed_addresses(IPVersion.V6Only):
@@ -255,7 +257,7 @@ def collect(sock, zeroconf, events):
 
 def main():
     parser = argparse.ArgumentParser(description="Collect SRP/DNS-SD Thread sensor batches")
-    parser.add_argument("--interface", default="wpan0", help="Thread interface for legacy DISCOVER")
+    parser.add_argument("--interface", default="wpan0", help="Required Thread interface")
     parser.add_argument("--discovery-interface", default="wlan0", help="OTBR mDNS uplink")
     parser.add_argument("--log-file", help="Also append to a rotating log (5 MiB, three backups)")
     args = parser.parse_args()
@@ -273,7 +275,7 @@ def main():
         parser.exit(1, "Install discovery support: sudo apt-get install python3-zeroconf\n")
     browser = zeroconf = None
     try:
-        thread_index = socket.if_nametoindex(args.interface)
+        socket.if_nametoindex(args.interface)
         zeroconf = Zeroconf(interfaces=discovery_interfaces(args.discovery_interface),
                             ip_version=IPVersion.All)
         events = queue.Queue(maxsize=128)
@@ -282,9 +284,7 @@ def main():
             sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             sock.bind(("::", PORT))
             sock.settimeout(0.5)
-            membership = socket.inet_pton(socket.AF_INET6, GROUP) + struct.pack("@I", thread_index)
-            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_JOIN_GROUP, membership)
-            logging.info("UDP [::]:%d; discovering %s on %s; legacy DISCOVER on %s",
+            logging.info("UDP [::]:%d; discovering version 2 %s on %s; Thread interface %s",
                          PORT, SERVICE_TYPE, args.discovery_interface, args.interface)
             collect(sock, zeroconf, events)
     except KeyboardInterrupt:

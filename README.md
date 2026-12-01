@@ -2,7 +2,7 @@
 
 Python receiver for the Pro Micro nRF52840 moisture sensor firmware on the
 [`nrf_moisture_node` branch](https://github.com/abdul2k10023/Agri_node/tree/nrf_moisture_node),
-DATA version 2 implementation commit `477c966`. This repository contains the Pi
+version 2 handshake implementation commit `9b0723c`. This repository contains the Pi
 collector, tests and a systemd unit, not RCP firmware or OTBR installation code.
 
 ## Requirements
@@ -231,7 +231,7 @@ python3 -u sensor_collector.py --interface wpan0 --discovery-interface wlan0 2>&
 This uses the versioned repository copy, so the separate old
 `~/sensor_collector.py` does not need updating. Expect `Discovered`, `OPEN`,
 `OPEN_ACK`, then `DATA version=2 ... average_us=... moisture_pct=...` messages once the sensor is ready. The first
-batch follows the handshake; later batches arrive every five minutes.
+batch follows the handshake; later batches follow the sensor's announced interval.
 With no sensor, a discovery/listening message without readings is normal.
 
 From a second terminal you can watch the log:
@@ -334,23 +334,26 @@ and [SRP server/client setup](https://openthread.io/reference/cli/concepts/srp).
 
 1. Browse `_moisture._udp.local.` through OTBR's mDNS proxy.
 2. Resolve IPv6 endpoints for `moist-<16 lowercase hexadecimal node ID>` with
-   TXT `version=1`.
-3. Send `OPEN version=1 request=NUMBER interval_ms=300000` from one persistent
+   TXT `version=2`. Older advertisements are ignored.
+3. Send `OPEN version=2 request=NUMBER` from one persistent
    UDP socket; retry the same request every five seconds until acknowledged.
-4. Accept `OPEN_ACK` and track the returned session per sensor.
+4. Accept `OPEN_ACK version=2` and track the returned session and `interval_ms`
+   per sensor. Supported intervals are 1000..600000 ms (one second to ten minutes).
 5. Receive the filtered average and percentage, log each new sequence, and send `DATA_ACK`.
 
 Example exchange:
 
 ```text
-OPEN version=1 request=42 interval_ms=300000
-OPEN_ACK version=1 request=42 session=123 interval_ms=300000 node=0123456789abcdef
+OPEN version=2 request=42
+OPEN_ACK version=2 request=42 session=123 interval_ms=300000 node=0123456789abcdef
 DATA version=2 node=0123456789abcdef session=123 seq=1 status=0 average_us=640 moisture_pct=42
 DATA_ACK session=123 seq=1
 ```
 
-The sensor sends the first batch after OPEN, then every five minutes. No request
-is required for each batch. On the sensor, ten raw times are filtered with
+The sensor sends the first batch after OPEN, then at its announced interval
+(currently five minutes by default). Changing the sensor to `120000U` selects
+two-minute reporting without a collector edit. No request is required for each
+batch. On the sensor, ten raw times are filtered with
 `margin = max(1.5 * IQR, 40 us)` and inclusive Q1-margin through Q3+margin bounds.
 The accepted times are averaged and only that average is converted to relative
 wetness using static dry/wet endpoints. The collector does not recalculate it.
@@ -362,18 +365,28 @@ and signed 32-bit `status` <= 0. Status 0 requires valid average and percentage.
 Negative status can accompany a usable result after partial acquisition failure.
 An average of -1 requires percentage -1; an invalid calibration can leave a valid
 average and percentage -1. Invalid or old DATA version 1 packets are not logged
-or acknowledged. SRP TXT, DISCOVER, OPEN and OPEN_ACK retain version 1; DATA_ACK
-is unchanged. Update the collector together with the sensor firmware.
+or acknowledged. SRP TXT, OPEN and OPEN_ACK also use version 2; DATA_ACK
+is unchanged. Version 1 control and multicast DISCOVER are not supported.
+Update the collector together with the sensor firmware.
 Application authentication/encryption is not implemented. Session IDs are
 correlation values, not credentials.
 
 Duplicate DATA packets are acknowledged again without logging another reading.
 Unanswered OPEN requests can try other advertised IPv6 addresses. A lost
-OPEN_ACK is recovered by repeating OPEN. After 11 minutes without accepted
-traffic, the collector reopens the session. Service addresses are periodically
-resolved again. Up to 64 sensor sessions are tracked independently. Malformed
-or out-of-range packets are ignored. Legacy multicast DISCOVER from the
-experimental `sensor_node` firmware is also supported.
+OPEN_ACK is recovered by repeating OPEN. The missing-DATA deadline is the
+sensor interval plus two minutes: seven minutes for a five-minute sensor, or
+four minutes for a two-minute sensor. The initial deadline starts at a new
+session's OPEN_ACK; each new DATA sequence restarts it. Duplicate DATA and ACKs
+do not extend it. Recovery retries the same OPEN every five seconds until ACK.
+If ACK arrives but DATA still does not, another recovery cycle is allowed after
+one more interval plus grace, rather than repeatedly reopening every poll.
+
+A rebooted sensor creates a new session and resets its sequence to 1 after OPEN;
+logs show OPEN, OPEN_ACK with the new session/interval, and then DATA. Until the
+missing-DATA deadline, an unchanged advertisement/address need not produce a
+log entry. OPEN/OPEN_ACK are not sent periodically during a healthy session.
+Service addresses are periodically resolved again. Up to 64 sensor sessions are
+tracked independently. Malformed or out-of-range packets are ignored.
 
 ## Tests
 
@@ -381,8 +394,9 @@ experimental `sensor_node` firmware is also supported.
 python3 -m unittest discover -v
 ```
 
-The 14 protocol tests use fake sockets and do not contact sensors or alter the
+The 19 protocol tests use fake sockets and do not contact sensors or alter the
 network. They cover discovery-to-OPEN, retries, lost ACKs, duplicate handling,
 bad values, DATA v2 averages/percentages, failure sentinels, old-format rejection,
-session recovery, multiple sensors and legacy discovery. Run them on each target
+session recovery, per-sensor intervals, duplicate deadline handling, multiple
+sensors and rejection of legacy control/discovery. Run them on each target
 after updates; they do not prove end-to-end radio/sensor operation.
