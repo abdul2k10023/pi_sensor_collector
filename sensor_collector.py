@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Collect filtered moisture DATA v2 via OTBR DNS-SD discovery."""
+"""Collect ten raw moisture charge times per DATA v2 batch via OTBR DNS-SD discovery."""
 
 import argparse
 import ipaddress
@@ -31,8 +31,7 @@ DATA = re.compile(
     rb"DATA version=2 node=(?P<node>[0-9a-f]{16})"
     rb" session=(?P<session>[0-9]{1,10}) seq=(?P<seq>[0-9]{1,10})"
     rb" status=(?P<status>-?[0-9]{1,10})"
-    rb" average_us=(?P<average_us>-?[0-9]{1,19})"
-    rb" moisture_pct=(?P<moisture_pct>-?[0-9]{1,3})"
+    rb" us=(?P<samples>-?[0-9]{1,5}(?:,-?[0-9]{1,5}){9})"
 )
 
 
@@ -153,13 +152,10 @@ class Collector:
             return
         sequence = int(message["seq"])
         status = int(message["status"])
-        average_us = int(message["average_us"])
-        moisture_pct = int(message["moisture_pct"])
+        samples = [int(value) for value in message["samples"].split(b",")]
         if (not 0 < sequence <= MAX_U32 or not -(1 << 31) <= status <= 0
-                or not -1 <= average_us < (1 << 63)
-                or not -1 <= moisture_pct <= 100
-                or (average_us == -1 and moisture_pct != -1)
-                or (status == 0 and (average_us < 0 or moisture_pct < 0))):
+                or any(not -1 <= value <= 10000 for value in samples)
+                or (status == 0 and -1 in samples)):
             return
         if sequence > session.last_sequence:
             logging.info("%s", packet.decode("ascii"))

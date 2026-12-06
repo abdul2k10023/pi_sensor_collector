@@ -2,7 +2,7 @@
 
 Python receiver for the Pro Micro nRF52840 moisture sensor firmware on the
 [`nrf_moisture_node` branch](https://github.com/abdul2k10023/Agri_node/tree/nrf_moisture_node),
-version 2 handshake implementation commit `9b0723c`. This repository contains the Pi
+version 2 handshake with ten raw charging times per DATA packet. This repository contains the Pi
 collector, tests and a systemd unit, not RCP firmware or OTBR installation code.
 
 ## Requirements
@@ -230,7 +230,7 @@ python3 -u sensor_collector.py --interface wpan0 --discovery-interface wlan0 2>&
 
 This uses the versioned repository copy, so the separate old
 `~/sensor_collector.py` does not need updating. Expect `Discovered`, `OPEN`,
-`OPEN_ACK`, then `DATA version=2 ... average_us=... moisture_pct=...` messages once the sensor is ready. The first
+`OPEN_ACK`, then `DATA version=2 ... us=62,63,61,62,63,62,61,62,63,62` messages once the sensor is ready. The first
 batch follows the handshake; later batches follow the sensor's announced interval.
 With no sensor, a discovery/listening message without readings is normal.
 
@@ -339,35 +339,47 @@ and [SRP server/client setup](https://openthread.io/reference/cli/concepts/srp).
    UDP socket; retry the same request every five seconds until acknowledged.
 4. Accept `OPEN_ACK version=2` and track the returned session and `interval_ms`
    per sensor. Supported intervals are 1000..600000 ms (one second to ten minutes).
-5. Receive the filtered average and percentage, log each new sequence, and send `DATA_ACK`.
+5. Receive ten raw charging times, log each new sequence, and send `DATA_ACK`.
 
 Example exchange:
 
 ```text
 OPEN version=2 request=42
-OPEN_ACK version=2 request=42 session=123 interval_ms=300000 node=0123456789abcdef
-DATA version=2 node=0123456789abcdef session=123 seq=1 status=0 average_us=640 moisture_pct=42
+OPEN_ACK version=2 request=42 session=123 interval_ms=30000 node=0123456789abcdef
+DATA version=2 node=0123456789abcdef session=123 seq=1 status=0 us=62,63,61,62,63,62,61,62,63,62
 DATA_ACK session=123 seq=1
 ```
 
-The sensor sends the first batch after OPEN, then at its announced interval
-(currently five minutes by default). Changing the sensor to `120000U` selects
-two-minute reporting without a collector edit. No request is required for each
-batch. On the sensor, ten raw times are filtered with
-`margin = max(1.5 * IQR, 40 us)` and inclusive Q1-margin through Q3+margin bounds.
-The accepted times are averaged and only that average is converted to relative
-wetness using static dry/wet endpoints. The collector does not recalculate it.
-See the firmware README for quartiles, minimum sample counts and calibration.
+The sensor sends the first ten-sample batch after OPEN, then every 30000 ms
+(30 seconds), announced in OPEN_ACK. No per-batch request is needed. There are
+no medium labels, averages or percentages. Samples are raw charging times in
+microseconds in acquisition order. The sensor uses COMP VDD/2, a 1 MHz hardware
+timer, 10 ms discharge and a 10000 us timeout.
 
-DATA version 2 replaces the old five-value `us=` field. The collector strictly
-accepts `average_us` >= -1 within signed 64-bit range, `moisture_pct` -1 or 0..100,
-and signed 32-bit `status` <= 0. Status 0 requires valid average and percentage.
-Negative status can accompany a usable result after partial acquisition failure.
-An average of -1 requires percentage -1; an invalid calibration can leave a valid
-average and percentage -1. Invalid or old DATA version 1 packets are not logged
-or acknowledged. SRP TXT, OPEN and OPEN_ACK also use version 2; DATA_ACK
-is unchanged. Version 1 control and multicast DISCOVER are not supported.
-Update the collector together with the sensor firmware.
+DATA validation requires exactly ten comma-separated integers, each 0..10000
+or -1 for failure; status is a signed 32-bit integer <= 0. Status zero requires
+all ten measurements valid. Failed or partially failed batches are logged and
+acknowledged, retaining each -1. SRP TXT, OPEN and OPEN_ACK retain version 2;
+DATA_ACK is unchanged. Earlier averaged DATA and version 1 packets are rejected.
+This is a prototype schema change: deploy the matching firmware and collector
+together, with no legacy-format compatibility.
+
+At 30-second intervals one node produces 2880 log records / 28800 raw values
+per day. The collector stores session metadata rather than readings in RAM.
+The rotating log is bounded to 5 MiB plus three backups (~20 MiB); archived logs
+are extra disk usage. Missing-DATA recovery occurs 150 seconds after the last
+new DATA (30-second interval plus 120-second grace).
+
+To start a fresh capture while preserving the previous current log:
+
+```bash
+sudo systemctl stop sensor-collector
+cp ~/sensor_collector.log ~/sensor_collector-$(date +%Y%m%d-%H%M%S).log
+truncate -s 0 ~/sensor_collector.log
+sudo systemctl start sensor-collector
+tail -f ~/sensor_collector.log
+```
+
 Application authentication/encryption is not implemented. Session IDs are
 correlation values, not credentials.
 
