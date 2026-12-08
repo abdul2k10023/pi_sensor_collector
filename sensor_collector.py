@@ -11,6 +11,7 @@ import secrets
 import socket
 import time
 from dataclasses import dataclass
+from decimal import Decimal
 
 PORT = 4242
 SERVICE_TYPE = "_moisture._udp.local."
@@ -31,7 +32,7 @@ DATA = re.compile(
     rb"DATA version=2 node=(?P<node>[0-9a-f]{16})"
     rb" session=(?P<session>[0-9]{1,10}) seq=(?P<seq>[0-9]{1,10})"
     rb" status=(?P<status>-?[0-9]{1,10})"
-    rb" us=(?P<samples>-?[0-9]{1,5}(?:,-?[0-9]{1,5}){9})"
+    rb" us=(?P<samples>-?[0-9]{1,5}(?:\.[0-9]{1,4})?(?:,-?[0-9]{1,5}(?:\.[0-9]{1,4})?){9})"
 )
 
 
@@ -152,9 +153,10 @@ class Collector:
             return
         sequence = int(message["seq"])
         status = int(message["status"])
-        samples = [int(value) for value in message["samples"].split(b",")]
+        samples = [Decimal(value.decode("ascii")) for value in message["samples"].split(b",")]
         if (not 0 < sequence <= MAX_U32 or not -(1 << 31) <= status <= 0
-                or any(not -1 <= value <= 10000 for value in samples)
+                or any(value != -1 and (not 0 <= value <= 10000 or
+                        value * 16 != (value * 16).to_integral_value()) for value in samples)
                 or (status == 0 and -1 in samples)):
             return
         if sequence > session.last_sequence:

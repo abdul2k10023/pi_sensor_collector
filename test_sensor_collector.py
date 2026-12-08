@@ -121,6 +121,22 @@ class ProtocolTests(unittest.TestCase):
         self.collector.tick(152)
         self.assertFalse(self.session.opened)
 
+    def test_fractional_microseconds_preserve_16mhz_ticks(self):
+        self.opened()
+        values = ["0.0625", "0.1250", "0.1875", "8.0625", "8.1250",
+                  "187.9375", "9999.9375", "10000.0000", "8", "0.0000"]
+        packet = self.data(samples=values)
+        with patch("sensor_collector.logging.info") as log:
+            self.collector.receive(packet, PEER, 2)
+        log.assert_called_once_with("%s", packet.decode("ascii"))
+        self.assertEqual(self.sock.sent[-1][0], b"DATA_ACK session=123 seq=1")
+
+    def test_invalid_fractional_microseconds_are_rejected(self):
+        self.opened()
+        for value in ("-0.0625", "8.0001", "8.01", "10000.0625", "8.06250", "nan"):
+            self.collector.receive(self.data(samples=[value] + [8] * 9), PEER, 2)
+        self.assertEqual(self.sock.sent, [])
+
     def test_new_session_resets_sequence(self):
         self.opened()
         self.collector.receive(self.data(seq=20), PEER, 2)

@@ -353,10 +353,12 @@ DATA_ACK session=123 seq=1
 The sensor sends the first ten-sample batch after OPEN, then every 30000 ms
 (30 seconds), announced in OPEN_ACK. No per-batch request is needed. There are
 no medium labels, averages or percentages. Samples are raw charging times in
-microseconds in acquisition order. The sensor uses COMP VDD/2, a 1 MHz hardware
+microseconds in acquisition order, retaining the 16 MHz timer resolution. For
+example, 129 ticks is transmitted and logged as 8.0625 us; failed samples are -1. The sensor uses COMP VDD/2, a 16 MHz hardware
 timer, 10 ms discharge and a 10000 us timeout.
 
-DATA validation requires exactly ten comma-separated integers, each 0..10000
+DATA validation requires exactly ten comma-separated microsecond values, each 0..10000
+in increments of 0.0625 us (1/16 us)
 or -1 for failure; status is a signed 32-bit integer <= 0. Status zero requires
 all ten measurements valid. Failed or partially failed batches are logged and
 acknowledged, retaining each -1. SRP TXT, OPEN and OPEN_ACK retain version 2;
