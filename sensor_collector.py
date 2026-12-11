@@ -16,10 +16,10 @@ from decimal import Decimal
 PORT = 4242
 SERVICE_TYPE = "_moisture._udp.local."
 MIN_INTERVAL_MS = 1000
-MAX_INTERVAL_MS = 600_000
+MAX_INTERVAL_MS = 1_200_000
 OPEN_RETRY = 5
 REPORT_GRACE = 120  # Two minutes beyond each sensor's announced interval.
-SESSION_TTL = 960
+SESSION_TTL = MAX_INTERVAL_MS / 1000 + REPORT_GRACE + 60
 MAX_U32 = (1 << 32) - 1
 MAX_NODES = 64
 SERVICE_NAME = re.compile(r"moist-([0-9a-f]{16})\._moisture\._udp\.local\.")

@@ -338,20 +338,20 @@ and [SRP server/client setup](https://openthread.io/reference/cli/concepts/srp).
 3. Send `OPEN version=2 request=NUMBER` from one persistent
    UDP socket; retry the same request every five seconds until acknowledged.
 4. Accept `OPEN_ACK version=2` and track the returned session and `interval_ms`
-   per sensor. Supported intervals are 1000..600000 ms (one second to ten minutes).
+   per sensor. Supported intervals are 1000..1200000 ms (one second to twenty minutes).
 5. Receive ten raw charging times, log each new sequence, and send `DATA_ACK`.
 
 Example exchange:
 
 ```text
 OPEN version=2 request=42
-OPEN_ACK version=2 request=42 session=123 interval_ms=30000 node=0123456789abcdef
+OPEN_ACK version=2 request=42 session=123 interval_ms=1200000 node=0123456789abcdef
 DATA version=2 node=0123456789abcdef session=123 seq=1 status=0 us=62,63,61,62,63,62,61,62,63,62
 DATA_ACK session=123 seq=1
 ```
 
-The sensor sends the first ten-sample batch after OPEN, then every 30000 ms
-(30 seconds), announced in OPEN_ACK. No per-batch request is needed. There are
+The sensor sends the first ten-sample batch after OPEN, then every 1200000 ms
+(20 minutes), announced in OPEN_ACK. No per-batch request is needed. There are
 no medium labels, averages or percentages. Samples are raw charging times in
 microseconds in acquisition order, retaining the 16 MHz timer resolution. For
 example, 129 ticks is transmitted and logged as 8.0625 us; failed samples are -1. The sensor uses COMP VDD/2, a 16 MHz hardware
@@ -366,11 +366,11 @@ DATA_ACK is unchanged. Earlier averaged DATA and version 1 packets are rejected.
 This is a prototype schema change: deploy the matching firmware and collector
 together, with no legacy-format compatibility.
 
-At 30-second intervals one node produces 2880 log records / 28800 raw values
+At 20-minute intervals one node produces 72 log records / 720 raw values
 per day. The collector stores session metadata rather than readings in RAM.
 The rotating log is bounded to 5 MiB plus three backups (~20 MiB); archived logs
-are extra disk usage. Missing-DATA recovery occurs 150 seconds after the last
-new DATA (30-second interval plus 120-second grace).
+are extra disk usage. Missing-DATA recovery occurs 22 minutes after the last
+new DATA (20-minute interval plus 120-second grace).
 
 To start a fresh capture while preserving the previous current log:
 
@@ -414,3 +414,9 @@ bad values, DATA v2 averages/percentages, failure sentinels, old-format rejectio
 session recovery, per-sensor intervals, duplicate deadline handling, multiple
 sensors and rejection of legacy control/discovery. Run them on each target
 after updates; they do not prove end-to-end radio/sensor operation.
+
+
+The stale undiscovered-session retention limit also accommodates the longest
+supported interval plus recovery grace, preventing early eviction during a
+temporary discovery gap. Deploy this collector update before expecting
+OPEN_ACK with interval_ms=1200000 to be accepted.

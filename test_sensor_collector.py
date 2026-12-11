@@ -191,8 +191,27 @@ class ProtocolTests(unittest.TestCase):
         self.assertTrue(self.session.opened)  # No immediate recovery loop.
         self.assertEqual(self.session.data_deadline, 482)
 
+    def test_twenty_minute_interval_keeps_session_until_22_minute_deadline(self):
+        self.opened(interval_ms=1200000)
+        self.collector.receive(self.data(), PEER, 2)
+        self.assertEqual(self.session.data_deadline, 1322)
+        self.collector.tick(1202)
+        self.assertTrue(self.session.opened)
+        self.collector.tick(1321.9)
+        self.assertTrue(self.session.opened)
+        self.collector.tick(1322)
+        self.assertFalse(self.session.opened)
+
+    def test_discovery_gap_does_not_prune_twenty_minute_session_early(self):
+        self.opened(interval_ms=1200000)
+        self.collector.receive(self.data(), PEER, 2)
+        self.session.service_name = None
+        self.collector.tick(1202)
+        self.assertIn(NODE, self.collector.sessions)
+        self.assertTrue(self.session.opened)
+
     def test_invalid_interval_or_old_ack_does_not_open_session(self):
-        for interval in (0, 999, 600001, MAX_U32 + 1):
+        for interval in (0, 999, 1200001, MAX_U32 + 1):
             self.opened(interval_ms=interval)
             self.assertFalse(self.session.opened)
         old_ack = (f"OPEN_ACK version=1 request={self.session.request} session=123 "
