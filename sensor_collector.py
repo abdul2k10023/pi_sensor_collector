@@ -8,6 +8,7 @@ from logging.handlers import RotatingFileHandler
 import queue
 import re
 import secrets
+import sqlite3
 import socket
 import time
 from dataclasses import dataclass
@@ -58,7 +59,8 @@ class Session:
 
 
 class Collector:
-    def __init__(self, sock):
+    def __init__(self, sock, publisher=None):
+        self.publisher = publisher
         self.sock = sock
         self.sessions = {}
 
@@ -160,6 +162,12 @@ class Collector:
                 or (status == 0 and -1 in samples)):
             return
         if sequence > session.last_sequence:
+            if self.publisher is not None:
+                try:
+                    self.publisher.enqueue(node, session_id, sequence, status, samples)
+                except sqlite3.Error:
+                    logging.exception("Could not persist batch; waiting for sensor retry")
+                    return
             logging.info("%s", packet.decode("ascii"))
             session.last_sequence = sequence
             session.data_deadline = now + session.interval_ms / 1000 + REPORT_GRACE
@@ -218,8 +226,8 @@ def discovery_interfaces(name):
     return interfaces
 
 
-def collect(sock, zeroconf, events):
-    collector = Collector(sock)
+def collect(sock, zeroconf, events, publisher=None):
+    collector = Collector(sock, publisher)
     services = {}
     while True:
         now = time.monotonic()
@@ -258,6 +266,7 @@ def main():
     parser.add_argument("--interface", default="wpan0", help="Required Thread interface")
     parser.add_argument("--discovery-interface", default="wlan0", help="OTBR mDNS uplink")
     parser.add_argument("--log-file", help="Also append to a rotating log (5 MiB, three backups)")
+    parser.add_argument("--push", action="store_true", help="Queue accepted batches for HTTPS delivery")
     args = parser.parse_args()
     handlers = [logging.StreamHandler()]
     if args.log_file:
@@ -271,7 +280,7 @@ def main():
         from zeroconf import IPVersion, ServiceBrowser, Zeroconf
     except ImportError:
         parser.exit(1, "Install discovery support: sudo apt-get install python3-zeroconf\n")
-    browser = zeroconf = None
+    browser = zeroconf = publisher = None
     try:
         socket.if_nametoindex(args.interface)
         zeroconf = Zeroconf(interfaces=discovery_interfaces(args.discovery_interface),
@@ -284,12 +293,17 @@ def main():
             sock.settimeout(0.5)
             logging.info("UDP [::]:%d; discovering version 2 %s on %s; Thread interface %s",
                          PORT, SERVICE_TYPE, args.discovery_interface, args.interface)
-            collect(sock, zeroconf, events)
+            if args.push:
+                from push_batches import BatchPublisher
+                publisher = BatchPublisher()
+            collect(sock, zeroconf, events, publisher)
     except KeyboardInterrupt:
         pass
     except (OSError, RuntimeError) as error:
         parser.exit(1, f"Collector: {error}\n")
     finally:
+        if publisher is not None:
+            publisher.close()
         if browser is not None:
             browser.cancel()
         if zeroconf is not None:

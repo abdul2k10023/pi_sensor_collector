@@ -1,7 +1,6 @@
 """Forward accepted DATA records using a local transactional outbox."""
 import json
 import logging
-import os
 import sqlite3
 import ssl
 import time
@@ -9,85 +8,74 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-from sensor_collector import DATA
+from threading import Event, Thread
 
-LOG = Path.home() / "sensor_collector.log"
 STATE = Path.home() / ".local/state/moisture-push"
 CONFIG = Path.home() / ".config/moisture-push"
 
 
-def enqueue(db, path):
-    with path.open("rb") as stream, db:
-        stat = os.fstat(stream.fileno())
-        # The first complete line also distinguishes reused inode numbers.
-        first = stream.readline()
-        if not first.endswith(b"\n"):
-            return
-        key = f"{stat.st_dev}/{stat.st_ino}/{first.hex()}"
-        row = db.execute("SELECT pos FROM cursor WHERE id=?", (key,)).fetchone()
-        pos = row[0] if row and row[0] <= stat.st_size else 0
-        stream.seek(pos)
-        for line in stream:
-            if not line.endswith(b"\n"):
-                break
-            pos += len(line)
-            stamp, _, message = line.rstrip().partition(b" DATA ")
-            if not message or len(stamp) != 23:
-                continue
-            match = DATA.fullmatch(b"DATA " + message)
-            if not match:
-                raise ValueError(f"Unrecognized DATA at {path}:{pos}")
-            received = datetime.strptime(stamp.decode(), "%Y-%m-%d %H:%M:%S,%f").astimezone()
-            item = dict(received_at=received.isoformat(), node=match["node"].decode(),
-                        session=int(match["session"]), seq=int(match["seq"]),
-                        status=int(match["status"]), raw_us=match["samples"].decode().split(","))
-            db.execute("INSERT INTO pending(body) VALUES (?)", (json.dumps(item),))
-        db.execute("INSERT OR REPLACE INTO cursor VALUES (?,?)", (key, pos))
+class BatchPublisher:
+    def __init__(self):
+        STATE.mkdir(parents=True, exist_ok=True)
+        self.path = STATE / "outbox.sqlite"
+        self.db = sqlite3.connect(self.path)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("CREATE TABLE IF NOT EXISTS pending(id INTEGER PRIMARY KEY,body TEXT NOT NULL)")
+        self.ready = Event()
+        self.stopping = Event()
+        self.worker = Thread(target=deliver, args=(self,), daemon=True)
+        self.worker.start()
+
+    def enqueue(self, node, session, seq, status, samples):
+        item = dict(received_at=datetime.now().astimezone().isoformat(), node=node,
+                    session=session, seq=seq, status=status, raw_us=[str(x) for x in samples])
+        with self.db:
+            self.db.execute("INSERT INTO pending(body) VALUES (?)", (json.dumps(item),))
+        self.ready.set()
+
+    def close(self):
+        self.stopping.set()
+        self.ready.set()
+        self.worker.join(timeout=16)
+        self.db.close()
 
 
-def main():
-    STATE.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(STATE / "outbox.sqlite")
-    db.executescript("""
-        CREATE TABLE IF NOT EXISTS cursor(id TEXT PRIMARY KEY,pos INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS pending(id INTEGER PRIMARY KEY,body TEXT NOT NULL);
-    """)
+def deliver(publisher):
+    db = sqlite3.connect(publisher.path)
+    while not publisher.stopping.is_set():
+        try:
+            send_pending(db, publisher)
+        except Exception:
+            logging.exception("Endpoint delivery paused; queued batches retained")
+            publisher.stopping.wait(30)
+    db.close()
+
+
+def send_pending(db, publisher):
     context = ssl.create_default_context(cafile=str(CONFIG / "server.crt"))
     token = (CONFIG / "token").read_text().strip()
     url = (CONFIG / "url").read_text().strip()
     if not url.startswith("https://"):
         raise ValueError("HTTPS required")
     backoff = 5
-    retry_at = 0
-    while True:
-        for path in reversed(sorted(LOG.parent.glob(LOG.name + "*"))):
-            if path != LOG and not path.suffix[1:].isdigit():
-                continue
-            try:
-                enqueue(db, path)
-            except FileNotFoundError:
-                continue  # rotation raced directory traversal
-        if time.monotonic() >= retry_at:
-            try:
-                while rows := db.execute("SELECT id,body FROM pending ORDER BY id LIMIT 100").fetchall():
-                    body = json.dumps({"batches": [json.loads(row[1]) for row in rows]}).encode()
-                    request = urllib.request.Request(url, data=body, headers={
-                        "Content-Type": "application/json", "Authorization": "Bearer " + token})
-                    with urllib.request.urlopen(request, context=context, timeout=15) as result:
-                        inserted = json.load(result)
-                    if type(inserted) is not int or not 0 <= inserted <= len(rows):
-                        raise ValueError("unexpected acknowledgement")
-                    with db:
-                        db.execute("DELETE FROM pending WHERE id<=?", (rows[-1][0],))
-                    logging.info("acknowledged %d batches (%d new)", len(rows), inserted)
-                backoff = 5
-            except (OSError, ValueError) as error:
-                logging.warning("delivery deferred: %s", error)
-                retry_at = time.monotonic() + backoff
-                backoff = min(backoff * 2, 300)
-        time.sleep(5)
-
-
-if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
-    main()
+    while not publisher.stopping.is_set():
+        publisher.ready.clear()
+        try:
+            while rows := db.execute("SELECT id,body FROM pending ORDER BY id LIMIT 100").fetchall():
+                body = json.dumps({"batches": [json.loads(row[1]) for row in rows]}).encode()
+                request = urllib.request.Request(url, data=body, headers={
+                    "Content-Type": "application/json", "Authorization": "Bearer " + token})
+                with urllib.request.urlopen(request, context=context, timeout=15) as result:
+                    inserted = json.load(result)
+                if type(inserted) is not int or not 0 <= inserted <= len(rows):
+                    raise ValueError("unexpected acknowledgement")
+                with db:
+                    db.execute("DELETE FROM pending WHERE id<=?", (rows[-1][0],))
+                logging.info("acknowledged %d batches (%d new)", len(rows), inserted)
+            backoff = 5
+        except (OSError, ValueError) as error:
+            logging.warning("delivery deferred: %s", error)
+            publisher.stopping.wait(backoff)
+            backoff = min(backoff * 2, 300)
+            continue
+        publisher.ready.wait(30)

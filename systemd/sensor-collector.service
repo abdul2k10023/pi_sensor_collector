@@ -8,7 +8,7 @@ StartLimitIntervalSec=0
 Type=simple
 User=abdul
 WorkingDirectory=/home/abdul/pi_sensor_collector
-ExecStart=/usr/bin/python3 -u /home/abdul/pi_sensor_collector/sensor_collector.py --interface wpan0 --discovery-interface wlan0 --log-file /home/abdul/sensor_collector.log
+ExecStart=/usr/bin/python3 -u /home/abdul/pi_sensor_collector/sensor_collector.py --interface wpan0 --discovery-interface wlan0 --push --log-file /home/abdul/sensor_collector.log
 Restart=always
 RestartSec=10
 

@@ -423,24 +423,22 @@ OPEN_ACK with interval_ms=1200000 to be accepted.
 
 ## Push batches to the Linux PC
 
-The optional moisture-push service reads newly appended DATA records, including
-retained rotations, and checkpoints each file offset in the same SQLite transaction
-as its pending batches. It reads completed records from the existing log every
-five seconds. The collector can acknowledge Thread packets independently of the PC.
-The sender posts up to 100 batches per HTTPS request and removes them from SQLite
-only after a successful acknowledgement. Retries back off to five minutes.
-Keep the SQLite file on persistent storage and monitor free space during long outages.
+Enable the included sensor-collector.service on the Pi with this branch checked
+out in ~/pi_sensor_collector. The service passes --push and --log-file. For
+each accepted DATA packet the collector commits its ordered samples to SQLite
+before acknowledging the sensor. An independent thread in that process posts
+up to 100 batches to the PC and removes them after acknowledgement. Retries
+back off to five minutes. The collector continues writing its rotating local log.
 
-Deploy push_batches.py and the matching sensor_collector.py in ~/moisture-push
-on the Pi. Under ~/.config/moisture-push (mode 0700), install the PC's public
-server.crt, its scoped token (mode 0600), and a file named url containing the full
-HTTPS /rpc/submit_batches URL. Copy credentials over an authenticated channel.
-Install systemd/moisture-push.service in /etc/systemd/system, then run:
+Configure ~/.config/moisture-push (mode 0700) with the PC's server.crt, its token
+(mode 0600), and a file named url containing the HTTPS /rpc/submit_batches URL.
+Transfer credentials over an authenticated channel. The outbox remains in
+~/.local/state/moisture-push/outbox.sqlite across upgrades and reboots.
+When migrating from the standalone sender, stop and disable moisture-push.service
+before restarting sensor-collector.service. The collector reuses its pending rows.
 
+    sudo install -m 644 systemd/sensor-collector.service /etc/systemd/system/
     sudo systemctl daemon-reload
-    sudo systemctl enable --now moisture-push
-    journalctl -u moisture-push -n 20
-    python3 -c 'import sqlite3,os; print(sqlite3.connect(os.path.expanduser("~/.local/state/moisture-push/outbox.sqlite")).execute("select count(*) from pending").fetchone()[0])'
-
-A repeated node/session/sequence with identical data is acknowledged by the PC.
-A conflicting payload remains queued for investigation.
+    sudo systemctl enable sensor-collector
+    sudo systemctl restart sensor-collector
+    journalctl -u sensor-collector -n 20
