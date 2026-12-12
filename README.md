@@ -420,3 +420,27 @@ The stale undiscovered-session retention limit also accommodates the longest
 supported interval plus recovery grace, preventing early eviction during a
 temporary discovery gap. Deploy this collector update before expecting
 OPEN_ACK with interval_ms=1200000 to be accepted.
+
+## Push batches to the Linux PC
+
+The optional moisture-push service reads newly appended DATA records, including
+retained rotations, and checkpoints each file offset in the same SQLite transaction
+as its pending batches. It reads completed records from the existing log every
+five seconds. The collector can acknowledge Thread packets independently of the PC.
+The sender posts up to 100 batches per HTTPS request and removes them from SQLite
+only after a successful acknowledgement. Retries back off to five minutes.
+Keep the SQLite file on persistent storage and monitor free space during long outages.
+
+Deploy push_batches.py and the matching sensor_collector.py in ~/moisture-push
+on the Pi. Under ~/.config/moisture-push (mode 0700), install the PC's public
+server.crt, its scoped token (mode 0600), and a file named url containing the full
+HTTPS /rpc/submit_batches URL. Copy credentials over an authenticated channel.
+Install systemd/moisture-push.service in /etc/systemd/system, then run:
+
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now moisture-push
+    journalctl -u moisture-push -n 20
+    python3 -c 'import sqlite3,os; print(sqlite3.connect(os.path.expanduser("~/.local/state/moisture-push/outbox.sqlite")).execute("select count(*) from pending").fetchone()[0])'
+
+A repeated node/session/sequence with identical data is acknowledged by the PC.
+A conflicting payload remains queued for investigation.

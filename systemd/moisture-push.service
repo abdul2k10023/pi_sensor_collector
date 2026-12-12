@@ -1,0 +1,13 @@
+[Unit]
+Description=Push collected moisture batches to PostgreSQL over HTTPS
+After=network-online.target sensor-collector.service
+[Service]
+User=abdul
+WorkingDirectory=/home/abdul/moisture-push
+ExecStart=/usr/bin/python3 -u /home/abdul/moisture-push/push_batches.py
+Restart=always
+RestartSec=10
+UMask=0077
+NoNewPrivileges=yes
+[Install]
+WantedBy=multi-user.target
