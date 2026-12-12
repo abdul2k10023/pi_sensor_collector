@@ -8,7 +8,6 @@ from logging.handlers import RotatingFileHandler
 import queue
 import re
 import secrets
-import sqlite3
 import socket
 import time
 from dataclasses import dataclass
@@ -59,8 +58,7 @@ class Session:
 
 
 class Collector:
-    def __init__(self, sock, publisher=None):
-        self.publisher = publisher
+    def __init__(self, sock):
         self.sock = sock
         self.sessions = {}
 
@@ -162,12 +160,6 @@ class Collector:
                 or (status == 0 and -1 in samples)):
             return
         if sequence > session.last_sequence:
-            if self.publisher is not None:
-                try:
-                    self.publisher.enqueue(node, session_id, sequence, status, samples)
-                except sqlite3.Error:
-                    logging.exception("Could not persist batch; waiting for sensor retry")
-                    return
             logging.info("%s", packet.decode("ascii"))
             session.last_sequence = sequence
             session.data_deadline = now + session.interval_ms / 1000 + REPORT_GRACE
@@ -226,8 +218,8 @@ def discovery_interfaces(name):
     return interfaces
 
 
-def collect(sock, zeroconf, events, publisher=None):
-    collector = Collector(sock, publisher)
+def collect(sock, zeroconf, events):
+    collector = Collector(sock)
     services = {}
     while True:
         now = time.monotonic()
@@ -266,8 +258,10 @@ def main():
     parser.add_argument("--interface", default="wpan0", help="Required Thread interface")
     parser.add_argument("--discovery-interface", default="wlan0", help="OTBR mDNS uplink")
     parser.add_argument("--log-file", help="Also append to a rotating log (5 MiB, three backups)")
-    parser.add_argument("--push", action="store_true", help="Queue accepted batches for HTTPS delivery")
+    parser.add_argument("--push", action="store_true", help="Deliver locally logged batches over HTTPS")
     args = parser.parse_args()
+    if args.push and not args.log_file:
+        parser.error("--push requires --log-file")
     handlers = [logging.StreamHandler()]
     if args.log_file:
         try:
@@ -295,8 +289,8 @@ def main():
                          PORT, SERVICE_TYPE, args.discovery_interface, args.interface)
             if args.push:
                 from push_batches import BatchPublisher
-                publisher = BatchPublisher()
-            collect(sock, zeroconf, events, publisher)
+                publisher = BatchPublisher(args.log_file)
+            collect(sock, zeroconf, events)
     except KeyboardInterrupt:
         pass
     except (OSError, RuntimeError) as error:

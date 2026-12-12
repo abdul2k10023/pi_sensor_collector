@@ -424,11 +424,13 @@ OPEN_ACK with interval_ms=1200000 to be accepted.
 ## Push batches to the Linux PC
 
 Enable the included sensor-collector.service on the Pi with this branch checked
-out in ~/pi_sensor_collector. The service passes --push and --log-file. For
-each accepted DATA packet the collector commits its ordered samples to SQLite
-before acknowledging the sensor. An independent thread in that process posts
-up to 100 batches to the PC and removes them after acknowledgement. Retries
-back off to five minutes. The collector continues writing its rotating local log.
+out in ~/pi_sensor_collector. The service passes --push and --log-file. The Thread receive handler uses the original validation, local logging and
+DATA_ACK sequence. A background thread within the collector independently reads
+completed DATA records from that log and retained rotations, checkpoints them
+in SQLite, and delivers them to the PC over HTTPS. Network outages, SQLite
+errors and retries belong to the publisher. It checks for new records every
+five seconds and backs off failed deliveries for up to five minutes. Recovery
+requires queued records or a retained local log.
 
 Configure ~/.config/moisture-push (mode 0700) with the PC's server.crt, its token
 (mode 0600), and a file named url containing the HTTPS /rpc/submit_batches URL.
